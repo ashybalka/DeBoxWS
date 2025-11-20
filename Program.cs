@@ -54,7 +54,7 @@ app.Map("/ws", async context =>
 
         try
         {
-            var buffer = new byte[1024];
+            var buffer = new byte[1024 * 4]; // Увеличил размер буфера
             while (webSocket.State == WebSocketState.Open)
             {
                 var result = await webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
@@ -62,6 +62,11 @@ app.Map("/ws", async context =>
                 {
                     await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
                     break;
+                }
+                else if (result.MessageType == WebSocketMessageType.Text)
+                {
+                    var json = Encoding.UTF8.GetString(buffer, 0, result.Count);
+                    await ProcessMessage(id, json, records, ref recordCounter); // Вызываем обработку сообщения
                 }
             }
         }
@@ -104,7 +109,7 @@ app.MapPost("/api/records", async (HttpContext context) =>
         var value1 = root.GetProperty("value1").GetString();
         var value2 = root.GetProperty("value2").GetString();
 
-        var newId = recordCounter++;
+        var newId = Interlocked.Increment(ref recordCounter);
         records[newId] = (value1, value2);
 
         var message = new
@@ -245,7 +250,7 @@ async Task SendRecordsToClient(WebSocket socket)
     }
 }
 
-async Task ProcessMessage(Guid senderId, string json)
+static async Task ProcessMessage(Guid senderId, string json, ConcurrentDictionary<int, (string Value1, string Value2)> recordsRef, ref int counterRef)
 {
     try
     {
@@ -262,8 +267,8 @@ async Task ProcessMessage(Guid senderId, string json)
                 var value1 = root.GetProperty("value1").GetString();
                 var value2 = root.GetProperty("value2").GetString();
 
-                var newId = recordCounter++;
-                records[newId] = (value1, value2);
+                var newId = Interlocked.Increment(ref counterRef);
+                recordsRef[newId] = (value1, value2);
 
                 var message = new
                 {
@@ -278,7 +283,7 @@ async Task ProcessMessage(Guid senderId, string json)
             {
                 var recordId = root.GetProperty("recordId").GetInt32();
 
-                if (records.TryRemove(recordId, out _))
+                if (recordsRef.TryRemove(recordId, out _))
                 {
                     var message = new
                     {
