@@ -5,41 +5,27 @@
     <title>Подключенные устройства</title>
     <style>
         body {
-            font-family: Arial, sans-serif;
+            font-family: Arial;
             margin: 20px;
         }
 
-        .input-section {
-            margin-bottom: 20px;
-        }
-
-            .input-section input {
-                margin-right: 10px;
-                padding: 5px;
-            }
-
-            .input-section button {
-                padding: 5px 10px;
-            }
-
         table {
-            border-collapse: collapse;
             width: 100%;
+            border-collapse: collapse;
         }
 
         th, td {
-            border: 1px solid #ddd;
+            border: 1px solid #ccc;
             padding: 8px;
-            text-align: left;
         }
 
         th {
-            background-color: #f2f2f2;
+            background: #eee;
         }
 
         .delete-btn {
-            background-color: #ff4444;
-            color: white;
+            background: #d33;
+            color: #fff;
             border: none;
             padding: 5px 10px;
             cursor: pointer;
@@ -47,186 +33,108 @@
     </style>
 </head>
 <body>
+
     <h1>ESP32 connected</h1>
     <ul id="espList"></ul>
 
-    <div class="input-section">
-        <input type="text" id="input1" placeholder="Введите первое значение">
-        <input type="text" id="input2" placeholder="Введите второе значение">
-        <button onclick="addRow()">Добавить в таблицу</button>
+    <div>
+        <input id="input1" placeholder="Значение 1">
+        <input id="input2" placeholder="Значение 2">
+        <button id="addBtn">Добавить</button>
     </div>
 
-    <table id="dataTable">
+    <table>
         <thead>
             <tr>
-                <th>Номер</th>
+                <th>ID</th>
                 <th>Значение 1</th>
                 <th>Значение 2</th>
-                <th>Действие</th>
+                <th></th>
             </tr>
         </thead>
-        <tbody id="tableBody">
-            <!-- Rows will be added here dynamically -->
-        </tbody>
+        <tbody id="tableBody"></tbody>
     </table>
 
     <script>
         (function () {
             const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-            const espSet = new Set();
             let ws;
-            let reconnectTimer;
 
-            const listEl = document.getElementById('espList');
-            const tableBody = document.getElementById('tableBody');
+            const espList = document.getElementById("espList");
+            const tableBody = document.getElementById("tableBody");
 
-            // Хранилище записей
-            const records = new Map();
-
-            function renderPresence() {
-                listEl.innerHTML = '';
-                if (espSet.size === 0) {
-                    const li = document.createElement('li');
-                    li.textContent = 'Нет подключений';
-                    listEl.appendChild(li);
+            function renderESP(ids) {
+                espList.innerHTML = "";
+                if (!ids.length) {
+                    espList.innerHTML = "<li>Нет подключений</li>";
                     return;
                 }
-                for (const id of espSet) {
-                    const li = document.createElement('li');
+                ids.forEach(id => {
+                    const li = document.createElement("li");
                     li.textContent = id;
-                    listEl.appendChild(li);
-                }
+                    espList.appendChild(li);
+                });
             }
 
-            function handlePresence(m) {
-                if (m.action === 'snapshot' && Array.isArray(m.ids)) {
-                    espSet.clear();
-                    m.ids.forEach(id => espSet.add(id));
-                } else if (m.action === 'join' && m.id) {
-                    espSet.add(m.id);
-                } else if (m.action === 'leave' && m.id) {
-                    espSet.delete(m.id);
-                }
-                renderPresence();
-            }
+            function renderTable(records) {
+                tableBody.innerHTML = "";
 
-            function renderTable() {
-                tableBody.innerHTML = '';
+                records.forEach(rec => {
+                    const tr = document.createElement("tr");
 
-                // Сортируем записи по ID
-                const sortedRecords = Array.from(records.entries()).sort((a, b) => a[0] - b[0]);
+                    tr.innerHTML = `
+                    <td>${rec.id}</td>
+                    <td>${rec.value1}</td>
+                    <td>${rec.value2}</td>
+                    <td><button class="delete-btn" data-id="${rec.id}">Удалить</button></td>
+                `;
 
-                for (const [id, record] of sortedRecords) {
-                    const tr = document.createElement('tr');
-
-                    const td1 = document.createElement('td');
-                    td1.textContent = id;
-
-                    const td2 = document.createElement('td');
-                    td2.textContent = record.value1;
-
-                    const td3 = document.createElement('td');
-                    td3.textContent = record.value2;
-
-                    const td4 = document.createElement('td');
-                    const deleteBtn = document.createElement('button');
-                    deleteBtn.className = 'delete-btn';
-                    deleteBtn.textContent = 'Удалить';
-                    deleteBtn.onclick = () => deleteRow(id);
-                    td4.appendChild(deleteBtn);
-
-                    tr.appendChild(td1);
-                    tr.appendChild(td2);
-                    tr.appendChild(td3);
-                    tr.appendChild(td4);
-
-                    tableBody.appendChild(tr);
-                }
-            }
-
-            function addRow() {
-                const input1 = document.getElementById('input1').value;
-                const input2 = document.getElementById('input2').value;
-
-                if (input1 && input2) {
-                    const message = {
-                        type: 'record_command',
-                        action: 'add',
-                        value1: input1,
-                        value2: input2
+                    tr.querySelector("button").onclick = () => {
+                        ws.send(JSON.stringify({
+                            type: "record_command",
+                            action: "delete",
+                            recordId: rec.id
+                        }));
                     };
 
-                    ws.send(JSON.stringify(message));
-
-                    // Clear inputs
-                    document.getElementById('input1').value = '';
-                    document.getElementById('input2').value = '';
-                }
+                    tableBody.appendChild(tr);
+                });
             }
 
-            function deleteRow(id) {
-                const message = {
-                    type: 'record_command',
-                    action: 'delete',
-                    recordId: id
-                };
-
-                ws.send(JSON.stringify(message));
-            }
-
-            function handleRecordUpdate(m) {
-                if (m.type === 'record_update') {
-                    if (m.action === 'add' && m.record) {
-                        records.set(m.record.id, {
-                            value1: m.record.value1,
-                            value2: m.record.value2
-                        });
-                    } else if (m.action === 'delete' && m.recordId) {
-                        records.delete(m.recordId);
-                    }
-                    renderTable();
-                } else if (m.type === 'records_snapshot' && Array.isArray(m.records)) {
-                    records.clear();
-                    for (const record of m.records) {
-                        records.set(record.id, {
-                            value1: record.value1,
-                            value2: record.value2
-                        });
-                    }
-                    renderTable();
-                }
-            }
-
-            function connectWs() {
+            function connect() {
                 ws = new WebSocket(`${proto}://${location.host}/ws?client=browser`);
-                ws.onopen = () => {
-                    clearTimeout(reconnectTimer);
+
+                ws.onmessage = e => {
+                    let msg;
+                    try { msg = JSON.parse(e.data); } catch { return; }
+
+                    if (msg.type === "presence_snapshot") renderESP(msg.ids);
+                    if (msg.type === "presence_update") renderESP(msg.ids);
+
+                    if (msg.type === "records_snapshot") renderTable(msg.records);
+                    if (msg.type === "records_update") renderTable(msg.records);
                 };
-                ws.onmessage = (e) => {
-                    if (typeof e.data === 'string') {
-                        try {
-                            const msg = JSON.parse(e.data);
-                            if (msg.type === 'presence') {
-                                handlePresence(msg);
-                            } else if (msg.type === 'record_update' || msg.type === 'records_snapshot') {
-                                handleRecordUpdate(msg);
-                            }
-                        } catch (err) {
-                            console.error('JSON parse error:', err);
-                        }
-                    }
-                };
-                ws.onclose = () => {
-                    reconnectTimer = setTimeout(connectWs, 1500);
-                };
-                ws.onerror = err => {
-                    console.error('WS error', err);
-                    try { ws.close(); } catch { }
-                };
+
+                ws.onclose = () => setTimeout(connect, 1000);
             }
 
-            renderPresence();
-            connectWs();
+            document.getElementById("addBtn").onclick = () => {
+                const value1 = document.getElementById("input1").value.trim();
+                const value2 = document.getElementById("input2").value.trim();
+                if (!value1 || !value2) return;
+
+                ws.send(JSON.stringify({
+                    type: "record_command",
+                    action: "add",
+                    value1,
+                    value2
+                }));
+
+                document.getElementById("input1").value = "";
+                document.getElementById("input2").value = "";
+            };
+
+            connect();
         })();
     </script>
 </body>

@@ -7,250 +7,97 @@ var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:5066");
 var app = builder.Build();
 
-app.Use(async (context, next) =>
-{
-    if (string.Equals(context.Request.Path.Value, "/", StringComparison.Ordinal))
-    {
-        context.Response.Redirect("/index.html", permanent: true);
-        return;
-    }
-    await next();
-});
-
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseWebSockets();
 
 app.MapGet("/health", () => "OK");
 
+// ================================
+//   STATE
+// ================================
+
 var connections = new ConcurrentDictionary<Guid, (WebSocket Socket, string Role)>();
 
-// Хранилище записей
 var records = new ConcurrentDictionary<int, (string Value1, string Value2)>();
 int recordCounter = 1;
 
-app.Map("/ws", async context =>
+// ================================
+//   WEBSOCKET
+// ================================
+
+app.Map("/ws", async ctx =>
 {
-    if (context.WebSockets.IsWebSocketRequest)
+    if (!ctx.WebSockets.IsWebSocketRequest)
     {
-        using var webSocket = await context.WebSockets.AcceptWebSocketAsync();
-        var role = context.Request.Query["client"].ToString();
-        if (string.IsNullOrWhiteSpace(role)) role = "unknown";
-        var id = Guid.NewGuid();
-        connections[id] = (webSocket, role);
+        ctx.Response.StatusCode = 400;
+        return;
+    }
 
-        Console.WriteLine($"[Connected] Role: {role}, Id: {id}");
-        PrintConnectedDevices(connections);
+    var socket = await ctx.WebSockets.AcceptWebSocketAsync();
+    var id = Guid.NewGuid();
+    var role = ctx.Request.Query["client"].ToString();
+    if (string.IsNullOrWhiteSpace(role)) role = "unknown";
 
-        // Отправляем snapshot новому клиенту
-        if (role == "browser")
+    connections[id] = (socket, role);
+
+    Console.WriteLine($"[Connected] {id} ({role})");
+
+    await SendPresenceSnapshot(socket);
+    await SendRecordsSnapshot(socket);
+
+    await BroadcastPresenceUpdate();
+
+    var buffer = new byte[4096];
+    var sb = new StringBuilder();
+
+    try
+    {
+        while (socket.State == WebSocketState.Open)
         {
-            await SendSnapshotToClient(webSocket);
-            await SendRecordsToClient(webSocket);
-        }
+            var result = await socket.ReceiveAsync(buffer, CancellationToken.None);
 
-        // Уведомляем всех браузеров о новом подключении
-        await BroadcastJoin(id.ToString(), role);
+            if (result.MessageType == WebSocketMessageType.Close)
+                break;
 
-        try
-        {
-            var buffer = new byte[1024];
-            while (webSocket.State == WebSocketState.Open)
+            if (result.MessageType == WebSocketMessageType.Text)
             {
-                var result = await webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
-                if (result.MessageType == WebSocketMessageType.Close)
+                sb.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+
+                if (result.EndOfMessage)
                 {
-                    await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
-                    break;
+                    var msg = sb.ToString();
+                    sb.Clear();
+
+                    Console.WriteLine($"[Message] {id}: {msg}");
+                    await HandleMessage(id, msg);
                 }
             }
         }
-        finally
-        {
-            connections.TryRemove(id, out _);
-            Console.WriteLine($"[Disconnected] Role: {role}, Id: {id}");
-            PrintConnectedDevices(connections);
-
-            // Уведомляем всех браузеров об отключении
-            await BroadcastLeave(id.ToString(), role);
-        }
     }
-    else
+    finally
     {
-        context.Response.StatusCode = 400;
+        connections.TryRemove(id, out _);
+        Console.WriteLine($"[Disconnected] {id} ({role})");
+
+        await BroadcastPresenceUpdate();
+
+        if (socket.State == WebSocketState.Open)
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
     }
 });
 
-// Эндпоинт для получения всех записей
-app.MapGet("/api/records", () =>
-{
-    var result = records.Select(r => new {
-        id = r.Key,
-        value1 = r.Value.Value1,
-        value2 = r.Value.Value2
-    }).ToList();
-    return result;
-});
+// ================================
+//   MESSAGE HANDLING
+// ================================
 
-// Эндпоинт для добавления записи
-app.MapPost("/api/records", async (HttpContext context) =>
-{
-    using var reader = new StreamReader(context.Request.Body);
-    var json = await reader.ReadToEndAsync();
-    try
-    {
-        using var doc = JsonDocument.Parse(json);
-        var root = doc.RootElement;
-        var value1 = root.GetProperty("value1").GetString();
-        var value2 = root.GetProperty("value2").GetString();
-
-        var newId = recordCounter++;
-        records[newId] = (value1, value2);
-
-        var message = new
-        {
-            type = "record_update",
-            action = "add",
-            record = new { id = newId, value1 = value1, value2 = value2 }
-        };
-
-        await BroadcastToBrowsers(message);
-
-        return Results.Ok(new { id = newId });
-    }
-    catch (Exception ex)
-    {
-        return Results.BadRequest(new { error = ex.Message });
-    }
-});
-
-app.MapDelete("/api/records/{id:int}", (int id) =>
-{
-    if (records.TryRemove(id, out _))
-    {
-        var message = new
-        {
-            type = "record_update",
-            action = "delete",
-            recordId = id
-        };
-
-        BroadcastToBrowsers(message);
-
-        return Results.Ok();
-    }
-    return Results.NotFound();
-});
-
-app.Run();
-
-static void PrintConnectedDevices(ConcurrentDictionary<Guid, (WebSocket Socket, string Role)> connections)
-{
-    Console.WriteLine("----- Connected Devices -----");
-    foreach (var kvp in connections)
-    {
-        Console.WriteLine($"Id: {kvp.Key} Role: {kvp.Value.Role} State: {kvp.Value.Socket.State}");
-    }
-    Console.WriteLine("-----------------------------");
-}
-
-async Task SendSnapshotToClient(WebSocket socket)
-{
-    var espIds = connections
-        .Where(c => c.Value.Role == "esp32" && c.Value.Socket.State == WebSocketState.Open)
-        .Select(c => c.Key.ToString())
-        .ToList();
-
-    var message = new
-    {
-        type = "presence",
-        action = "snapshot",
-        ids = espIds
-    };
-
-    var json = JsonSerializer.Serialize(message);
-    var bytes = Encoding.UTF8.GetBytes(json);
-
-    if (socket.State == WebSocketState.Open)
-    {
-        await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-    }
-}
-
-async Task BroadcastJoin(string id, string role)
-{
-    if (role != "esp32") return;
-
-    var message = new
-    {
-        type = "presence",
-        action = "join",
-        id = id
-    };
-
-    await BroadcastToBrowsers(message);
-}
-
-async Task BroadcastLeave(string id, string role)
-{
-    if (role != "esp32") return;
-
-    var message = new
-    {
-        type = "presence",
-        action = "leave",
-        id = id
-    };
-
-    await BroadcastToBrowsers(message);
-}
-
-async Task BroadcastToBrowsers(object message)
-{
-    var json = JsonSerializer.Serialize(message);
-    var bytes = Encoding.UTF8.GetBytes(json);
-
-    var browsers = connections
-        .Where(c => c.Value.Role == "browser" && c.Value.Socket.State == WebSocketState.Open)
-        .Select(c => c.Value.Socket)
-        .ToList();
-
-    foreach (var socket in browsers)
-    {
-        try
-        {
-            await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Error sending to browser: {ex.Message}");
-        }
-    }
-}
-
-async Task SendRecordsToClient(WebSocket socket)
-{
-    var message = new
-    {
-        type = "records_snapshot",
-        records = records.Select(r => new { id = r.Key, value1 = r.Value.Value1, value2 = r.Value.Value2 }).ToList()
-    };
-
-    var json = JsonSerializer.Serialize(message);
-    var bytes = Encoding.UTF8.GetBytes(json);
-
-    if (socket.State == WebSocketState.Open)
-    {
-        await socket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
-    }
-}
-
-async Task ProcessMessage(Guid senderId, string json)
+async Task HandleMessage(Guid senderId, string json)
 {
     try
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
+
         var type = root.GetProperty("type").GetString();
 
         if (type == "record_command")
@@ -259,41 +106,153 @@ async Task ProcessMessage(Guid senderId, string json)
 
             if (action == "add")
             {
-                var value1 = root.GetProperty("value1").GetString();
-                var value2 = root.GetProperty("value2").GetString();
+                var v1 = root.GetProperty("value1").GetString();
+                var v2 = root.GetProperty("value2").GetString();
 
-                var newId = recordCounter++;
-                records[newId] = (value1, value2);
+                var id = recordCounter++;
+                records[id] = (v1, v2);
 
-                var message = new
-                {
-                    type = "record_update",
-                    action = "add",
-                    record = new { id = newId, value1 = value1, value2 = value2 }
-                };
+                Console.WriteLine($"[Record added] {id} {v1}/{v2}");
 
-                await BroadcastToBrowsers(message);
+                await BroadcastRecordsUpdate();
             }
             else if (action == "delete")
             {
-                var recordId = root.GetProperty("recordId").GetInt32();
+                var recId = root.GetProperty("recordId").GetInt32();
 
-                if (records.TryRemove(recordId, out _))
+                if (records.TryRemove(recId, out _))
                 {
-                    var message = new
-                    {
-                        type = "record_update",
-                        action = "delete",
-                        recordId = recordId
-                    };
+                    Console.WriteLine($"[Record deleted] {recId}");
 
-                    await BroadcastToBrowsers(message);
+                    await BroadcastRecordsUpdate();
                 }
             }
         }
     }
     catch (Exception ex)
     {
-        Console.WriteLine($"Error processing message: {ex.Message}");
+        Console.WriteLine($"[Error] {ex.Message}");
     }
 }
+
+// ================================
+//   PRESENCE
+// ================================
+
+async Task SendPresenceSnapshot(WebSocket socket)
+{
+    var ids = connections
+        .Where(c => c.Value.Role == "esp32")
+        .Select(c => c.Key.ToString())
+        .ToList();
+
+    var obj = new
+    {
+        type = "presence_snapshot",
+        ids
+    };
+
+    await Send(socket, obj);
+}
+
+async Task BroadcastPresenceUpdate()
+{
+    var ids = connections
+       .Where(c => c.Value.Role == "esp32")
+       .Select(c => c.Key.ToString())
+       .ToList();
+
+    var obj = new
+    {
+        type = "presence_update",
+        ids
+    };
+
+    await BroadcastToBrowsers(obj);
+}
+
+// ================================
+//   RECORDS
+// ================================
+
+async Task SendRecordsSnapshot(WebSocket socket)
+{
+    var list = records
+        .Select(r => new { id = r.Key, value1 = r.Value.Value1, value2 = r.Value.Value2 })
+        .OrderBy(r => r.id)
+        .ToList();
+
+    var obj = new
+    {
+        type = "records_snapshot",
+        records = list
+    };
+
+    await Send(socket, obj);
+}
+
+async Task BroadcastRecordsUpdate()
+{
+    // Перенумеровка
+    var ordered = records
+        .OrderBy(r => r.Key)
+        .Select(r => (r.Value.Value1, r.Value.Value2))
+        .ToList();
+
+    records.Clear();
+
+    int newId = 1;
+    foreach (var r in ordered)
+    {
+        records[newId] = (r.Value1, r.Value2);
+        newId++;
+    }
+
+    // Обновляем глобальный счётчик
+    recordCounter = records.Count + 1;
+
+    // Готовим список для отправки
+    var list = records
+        .Select(r => new { id = r.Key, value1 = r.Value.Value1, value2 = r.Value.Value2 })
+        .OrderBy(r => r.id)
+        .ToList();
+
+    var obj = new
+    {
+        type = "records_update",
+        records = list
+    };
+
+    await BroadcastToBrowsers(obj);
+}
+
+// ================================
+//   HELPERS
+// ================================
+
+async Task BroadcastToBrowsers(object message)
+{
+    var data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message));
+
+    foreach (var c in connections)
+    {
+        if (c.Value.Role != "browser") continue;
+        if (c.Value.Socket.State != WebSocketState.Open) continue;
+
+        try
+        {
+            await c.Value.Socket.SendAsync(data, WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+        catch { }
+    }
+}
+
+async Task Send(WebSocket socket, object message)
+{
+    if (socket.State != WebSocketState.Open) return;
+
+    var data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message));
+    await socket.SendAsync(data, WebSocketMessageType.Text, true, CancellationToken.None);
+}
+
+app.Run();
