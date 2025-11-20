@@ -1,0 +1,233 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <title>Подключенные устройства</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 20px;
+        }
+
+        .input-section {
+            margin-bottom: 20px;
+        }
+
+            .input-section input {
+                margin-right: 10px;
+                padding: 5px;
+            }
+
+            .input-section button {
+                padding: 5px 10px;
+            }
+
+        table {
+            border-collapse: collapse;
+            width: 100%;
+        }
+
+        th, td {
+            border: 1px solid #ddd;
+            padding: 8px;
+            text-align: left;
+        }
+
+        th {
+            background-color: #f2f2f2;
+        }
+
+        .delete-btn {
+            background-color: #ff4444;
+            color: white;
+            border: none;
+            padding: 5px 10px;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+    <h1>ESP32 connected</h1>
+    <ul id="espList"></ul>
+
+    <div class="input-section">
+        <input type="text" id="input1" placeholder="Введите первое значение">
+        <input type="text" id="input2" placeholder="Введите второе значение">
+        <button onclick="addRow()">Добавить в таблицу</button>
+    </div>
+
+    <table id="dataTable">
+        <thead>
+            <tr>
+                <th>Номер</th>
+                <th>Значение 1</th>
+                <th>Значение 2</th>
+                <th>Действие</th>
+            </tr>
+        </thead>
+        <tbody id="tableBody">
+            <!-- Rows will be added here dynamically -->
+        </tbody>
+    </table>
+
+    <script>
+        (function () {
+            const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+            const espSet = new Set();
+            let ws;
+            let reconnectTimer;
+
+            const listEl = document.getElementById('espList');
+            const tableBody = document.getElementById('tableBody');
+
+            // Хранилище записей
+            const records = new Map();
+
+            function renderPresence() {
+                listEl.innerHTML = '';
+                if (espSet.size === 0) {
+                    const li = document.createElement('li');
+                    li.textContent = 'Нет подключений';
+                    listEl.appendChild(li);
+                    return;
+                }
+                for (const id of espSet) {
+                    const li = document.createElement('li');
+                    li.textContent = id;
+                    listEl.appendChild(li);
+                }
+            }
+
+            function handlePresence(m) {
+                if (m.action === 'snapshot' && Array.isArray(m.ids)) {
+                    espSet.clear();
+                    m.ids.forEach(id => espSet.add(id));
+                } else if (m.action === 'join' && m.id) {
+                    espSet.add(m.id);
+                } else if (m.action === 'leave' && m.id) {
+                    espSet.delete(m.id);
+                }
+                renderPresence();
+            }
+
+            function renderTable() {
+                tableBody.innerHTML = '';
+
+                // Сортируем записи по ID
+                const sortedRecords = Array.from(records.entries()).sort((a, b) => a[0] - b[0]);
+
+                for (const [id, record] of sortedRecords) {
+                    const tr = document.createElement('tr');
+
+                    const td1 = document.createElement('td');
+                    td1.textContent = id;
+
+                    const td2 = document.createElement('td');
+                    td2.textContent = record.value1;
+
+                    const td3 = document.createElement('td');
+                    td3.textContent = record.value2;
+
+                    const td4 = document.createElement('td');
+                    const deleteBtn = document.createElement('button');
+                    deleteBtn.className = 'delete-btn';
+                    deleteBtn.textContent = 'Удалить';
+                    deleteBtn.onclick = () => deleteRow(id);
+                    td4.appendChild(deleteBtn);
+
+                    tr.appendChild(td1);
+                    tr.appendChild(td2);
+                    tr.appendChild(td3);
+                    tr.appendChild(td4);
+
+                    tableBody.appendChild(tr);
+                }
+            }
+
+            function addRow() {
+                const input1 = document.getElementById('input1').value;
+                const input2 = document.getElementById('input2').value;
+
+                if (input1 && input2) {
+                    const message = {
+                        type: 'record_command',
+                        action: 'add',
+                        value1: input1,
+                        value2: input2
+                    };
+
+                    ws.send(JSON.stringify(message));
+
+                    // Clear inputs
+                    document.getElementById('input1').value = '';
+                    document.getElementById('input2').value = '';
+                }
+            }
+
+            function deleteRow(id) {
+                const message = {
+                    type: 'record_command',
+                    action: 'delete',
+                    recordId: id
+                };
+
+                ws.send(JSON.stringify(message));
+            }
+
+            function handleRecordUpdate(m) {
+                if (m.type === 'record_update') {
+                    if (m.action === 'add' && m.record) {
+                        records.set(m.record.id, {
+                            value1: m.record.value1,
+                            value2: m.record.value2
+                        });
+                    } else if (m.action === 'delete' && m.recordId) {
+                        records.delete(m.recordId);
+                    }
+                    renderTable();
+                } else if (m.type === 'records_snapshot' && Array.isArray(m.records)) {
+                    records.clear();
+                    for (const record of m.records) {
+                        records.set(record.id, {
+                            value1: record.value1,
+                            value2: record.value2
+                        });
+                    }
+                    renderTable();
+                }
+            }
+
+            function connectWs() {
+                ws = new WebSocket(`${proto}://${location.host}/ws?client=browser`);
+                ws.onopen = () => {
+                    clearTimeout(reconnectTimer);
+                };
+                ws.onmessage = (e) => {
+                    if (typeof e.data === 'string') {
+                        try {
+                            const msg = JSON.parse(e.data);
+                            if (msg.type === 'presence') {
+                                handlePresence(msg);
+                            } else if (msg.type === 'record_update' || msg.type === 'records_snapshot') {
+                                handleRecordUpdate(msg);
+                            }
+                        } catch (err) {
+                            console.error('JSON parse error:', err);
+                        }
+                    }
+                };
+                ws.onclose = () => {
+                    reconnectTimer = setTimeout(connectWs, 1500);
+                };
+                ws.onerror = err => {
+                    console.error('WS error', err);
+                    try { ws.close(); } catch { }
+                };
+            }
+
+            renderPresence();
+            connectWs();
+        })();
+    </script>
+</body>
+</html>
