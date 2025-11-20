@@ -21,6 +21,26 @@ var connections = new ConcurrentDictionary<Guid, (WebSocket Socket, string Role)
 
 var records = new ConcurrentDictionary<int, (string Value1, string Value2)>();
 int recordCounter = 1;
+int recordSendIndex = 1;
+// ================================
+//   TIMER: каждые 10 секунд
+// ================================
+var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+
+_ = Task.Run(async () =>
+{
+    while (await timer.WaitForNextTickAsync())
+    {
+        try
+        {
+            await BroadcastOneRecordToEsp();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("[Timer error] " + ex.Message);
+        }
+    }
+});
 
 // ================================
 //   WEBSOCKET
@@ -253,6 +273,55 @@ async Task Send(WebSocket socket, object message)
 
     var data = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message));
     await socket.SendAsync(data, WebSocketMessageType.Text, true, CancellationToken.None);
+}
+
+async Task BroadcastOneRecordToEsp()
+{
+    if (records.IsEmpty)
+        return;
+
+    // Если индекс вышел за предел — начинаем сначала
+    if (recordSendIndex > records.Count)
+        recordSendIndex = 1;
+
+    // Если запись была удалена — ищем следующую существующую
+    while (!records.ContainsKey(recordSendIndex))
+    {
+        recordSendIndex++;
+        if (recordSendIndex > records.Count)
+            recordSendIndex = 1;
+    }
+
+    var rec = records[recordSendIndex];
+
+    var obj = new
+    {
+        type = "record_single",
+        id = recordSendIndex,
+        value1 = rec.Value1,
+        value2 = rec.Value2.ToUpper()
+    };
+
+    var json = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(obj));
+
+    foreach (var c in connections)
+    {
+        if (c.Value.Role != "esp32") continue;
+        if (c.Value.Socket.State != WebSocketState.Open) continue;
+
+        try
+        {
+            await c.Value.Socket.SendAsync(json, WebSocketMessageType.Text, true, CancellationToken.None);
+            Console.WriteLine($"[Timer] Sent record {recordSendIndex} → ESP {c.Key}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Send error] {ex.Message}");
+        }
+    }
+
+    // Переходим к следующей записи
+    recordSendIndex++;
 }
 
 app.Run();
